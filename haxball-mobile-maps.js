@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         HaxBall Mobile + Map Picker
-// @version      1.0
+// @version      1.1
 // @match        https://www.haxball.com/play*
 // @grant        none
 // ==/UserScript==
@@ -73,7 +73,7 @@
         "have fun and enjoy the game; a positive attitude enhances performance."
     ];
 
-    const CONTROLS_CSS = "#joystick,#kick{z-index:100;bottom:CONTROLS_MARGINvw}.neo{opacity:CONTROLS_OPACITY;background-color:#c2c2c255;box-shadow:6px 6px 10px 0 #a5abb133,-5px -5px 9px 0 #a5abb133;color:#dedede55;font-weight:bolder;font-size:1.5rem}.sizer{width:CONTROLS_WIDTH%;aspect-ratio:1/1}#joystick{left:CONTROLS_MARGIN%;overflow:visible;touch-action:none}#thumb{width:40%;height:40%;background-color:#ecf0f3cc}#kick{right:CONTROLS_MARGIN%;touch-action:none}button.neo:active{opacity:KICK_OPACITY}";
+    const CONTROLS_CSS = "#joystick,#kick{z-index:100;bottom:CONTROLS_MARGINvw}.neo{opacity:CONTROLS_OPACITY;background-color:#c2c2c255;box-shadow:6px 6px 10px 0 #a5abb133,-5px -5px 9px 0 #a5abb133;color:#dedede55;font-weight:bolder;font-size:1.5rem}.sizer{width:CONTROLS_WIDTH%;aspect-ratio:1/1}#joystick{left:CONTROLS_MARGIN%;overflow:visible;touch-action:none}#thumb{width:40%;height:40%;background-color:#ecf0f3cc}#kick{right:CONTROLS_MARGIN%;touch-action:none}button.neo:active{opacity:KICK_OPACITY}#joystick,#kick,#thumb{-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;user-select:none}";
 
     ///////////////////////////////////////// VARIABLES /////////////////////////////////////////
 
@@ -94,6 +94,14 @@
     let thumb;
     let kickButton;
     let joystickTouchId = null;
+    let joystickDirection = '';      // arah joystick saat ini (untuk hysteresis)
+    let refreshQueued = false;
+    const wantedKeys = new Set();    // tombol yang SEHARUSNYA sedang ditekan
+    const sentKeys = new Set();      // tombol yang sudah dikirim ke game
+    const DIRECTIONS = ['d', 'sd', 's', 'sa', 'a', 'wa', 'w', 'wd'];
+    const DEADZONE = 0.2;            // 20% radius di tengah joystick = tidak bergerak
+    const HYSTERESIS = 0.15;         // cegah arah bolak-balik di batas sektor
+    const KEY_CODES = { KeyW: 87, KeyA: 65, KeyS: 83, KeyD: 68, KeyX: 88 };
     let currentMap = null;   // { id, name } peta HaxMaps yang terakhir dimuat
 
     ///////////////////////////////////////// MAIN /////////////////////////////////////////
@@ -124,10 +132,25 @@
         setupCopyright();
         setupAbout();
 
-        new MutationObserver(refresh).observe(body, { childList: true, subtree: true });
+        new MutationObserver(scheduleRefresh).observe(body, { childList: true, subtree: true });
         refresh();
 
+        // Game mereset semua tombol saat iframe kehilangan fokus; kirim ulang tombol yang masih ditahan.
+        gameFrame.addEventListener('blur', function () {
+            sentKeys.clear();
+            setTimeout(syncKeys, 0);
+        });
+        // Jangan sampai ada tombol nyangkut saat app pindah ke background.
+        document.addEventListener('visibilitychange', function () { if (document.hidden) { resetJoystick(); releaseAllKeys(); } });
+        window.addEventListener('pagehide', releaseAllKeys);
+
         console.log("PAGE_LOADED");
+    }
+
+    function scheduleRefresh() {
+        if (refreshQueued) return;
+        refreshQueued = true;
+        requestAnimationFrame(function () { refreshQueued = false; refresh(); });
     }
 
     function refresh() {
@@ -342,7 +365,9 @@
             input.dispatchEvent(new gameFrame.Event('change', { bubbles: true }));
 
             const match = text.match(/"?name"?\s*:\s*"((?:[^"\\]|\\.)*)"/);
-            currentMap = { id: Number(id), name: match ? match[1] : null };
+            let mapName = null;
+            if (match) { try { mapName = JSON.parse('"' + match[1] + '"'); } catch { mapName = match[1]; } }
+            currentMap = { id: Number(id), name: mapName };
             closeDialog();
         } catch (err) {
             console.warn(err);
@@ -604,6 +629,14 @@
         const view = visible ? 'visible' : 'hidden';
         joystick.setAttribute('view', view);
         kickButton.setAttribute('view', view);
+        if (visible) {
+            if (joystickTouchId === null) centerThumb();
+        } else {
+            // Kontrol hilang saat jari masih menekan -> tombol bisa nyangkut. Lepas semuanya.
+            joystickTouchId = null;
+            joystickDirection = '';
+            releaseAllKeys();
+        }
     }
 
     function optionInputs() {
@@ -626,22 +659,63 @@
     }
 
     function sendKey(type, code) {
-        gameDoc.dispatchEvent(new gameFrame.KeyboardEvent(type, { code: code }));
+        const keyCode = KEY_CODES[code];
+        gameDoc.dispatchEvent(new gameFrame.KeyboardEvent(type, {
+            code: code,
+            key: code.slice(3).toLowerCase(),
+            keyCode: keyCode,
+            which: keyCode,
+            bubbles: true,
+            cancelable: true
+        }));
+    }
+
+    // Hanya kirim event saat status tombol benar-benar berubah (tidak spam keyup/keydown tiap gerakan jari).
+    function syncKeys() {
+        Object.keys(KEY_CODES).forEach(function (code) {
+            const want = wantedKeys.has(code);
+            if (want === sentKeys.has(code)) return;
+            if (want) sentKeys.add(code); else sentKeys.delete(code);
+            sendKey(want ? 'keydown' : 'keyup', code);
+        });
+    }
+
+    function setKey(code, down) {
+        if (down) wantedKeys.add(code); else wantedKeys.delete(code);
+        syncKeys();
+    }
+
+    function releaseAllKeys() {
+        wantedKeys.clear();
+        syncKeys();
     }
 
     function kick(type) {
-        sendKey(type, 'KeyX');
+        setKey('KeyX', type === 'keydown');
     }
 
     function emulateKeys(keys) {
         ['w', 'a', 's', 'd'].forEach(function (k) {
-            sendKey(keys.includes(k) ? 'keydown' : 'keyup', 'Key' + k.toUpperCase());
+            setKey('Key' + k.toUpperCase(), keys.includes(k));
         });
     }
 
-    function getDirection(x, y) {
-        const angle = (Math.atan2(y, x) + 2 * Math.PI) % (2 * Math.PI);
-        return ['d', 'sd', 's', 'sa', 'a', 'wa', 'w', 'wd'][Math.round(angle / (Math.PI / 4)) % 8];
+    // Arah 8 penjuru. 'previous' dipakai untuk hysteresis supaya arah tidak bergetar di batas sektor.
+    function getDirection(x, y, previous) {
+        const sector = ((Math.atan2(y, x) + 2 * Math.PI) % (2 * Math.PI)) / (Math.PI / 4);   // 0..8
+        const prev = DIRECTIONS.indexOf(previous);
+        if (prev >= 0) {
+            let diff = Math.abs(sector - prev);
+            diff = Math.min(diff, 8 - diff);
+            if (diff < 0.5 + HYSTERESIS) return previous;
+        }
+        return DIRECTIONS[Math.round(sector) % 8];
+    }
+
+    // Keyboard chat yang masih fokus membuat game mengabaikan tombol gerak.
+    function blurGameInput() {
+        const active = gameDoc.activeElement;
+        if (active && /^(INPUT|TEXTAREA)$/.test(active.tagName)) active.blur();
     }
 
     // Hanya baca jari yang menyentuh joystick, supaya tidak tertukar dengan jari di tombol tendang.
@@ -651,7 +725,10 @@
 
     function handleTouchStart(e) {
         e.preventDefault();
+        // Sisa sentuhan lama yang event 'end'-nya hilang -> anggap sudah lepas.
+        if (joystickTouchId !== null && !joystickTouch(e.touches)) joystickTouchId = null;
         if (joystickTouchId !== null) return;
+        blurGameInput();
         const touch = e.changedTouches[0];
         joystickTouchId = touch.identifier;
         updateJoystick(touch);
@@ -676,13 +753,23 @@
 
         thumb.style.left = rect.width / 2 + distance * Math.cos(angle) - thumb.clientWidth / 2 + 'px';
         thumb.style.top = rect.height / 2 + distance * Math.sin(angle) - thumb.clientHeight / 2 + 'px';
-        emulateKeys(getDirection(dx, dy));
+
+        // Deadzone di tengah: jari yang hanya menempel tidak boleh menggerakkan pemain ke arah acak.
+        joystickDirection = Math.hypot(dx, dy) < (rect.width / 2) * DEADZONE
+            ? ''
+            : getDirection(dx, dy, joystickDirection);
+        emulateKeys(joystickDirection);
+    }
+
+    function centerThumb() {
+        thumb.style.left = (joystick.clientWidth - thumb.clientWidth) / 2 + 'px';
+        thumb.style.top = (joystick.clientHeight - thumb.clientHeight) / 2 + 'px';
     }
 
     function resetJoystick() {
         joystickTouchId = null;
-        thumb.style.left = joystick.clientWidth / 2 - thumb.clientWidth / 2 + 'px';
-        thumb.style.top = joystick.clientHeight / 2 - thumb.clientHeight / 2 + 'px';
+        joystickDirection = '';
+        centerThumb();
         emulateKeys('');
     }
 
@@ -716,6 +803,7 @@
         joystick.addEventListener('touchmove', handleTouchMove, { passive: false });
         joystick.addEventListener('touchend', handleTouchEnd);
         joystick.addEventListener('touchcancel', handleTouchEnd);
+        joystick.addEventListener('contextmenu', function (e) { e.preventDefault(); });
 
         kickButton = document.createElement('button');
         kickButton.id = 'kick';
@@ -723,9 +811,10 @@
         kickButton.setAttribute('view', 'hidden');
         kickButton.setAttribute('float', '');
         kickButton.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><path d="M290 49c-16 0-32 14-38 36-6 25 5 48 22 52 18 5 39-10 45-35 7-25-5-48-22-52l-7-1zM89 68 78 87c32 16 63 34 96 47l28-12c-40-16-77-34-113-54zm148 56c-48 26-98 42-154 62l9 16c52-16 111-33 161-56-7-6-12-13-16-22zm30 35c-22 11-46 20-71 29-20 45-28 95-37 140l-2 11-101-40-16 26 130 60 3-4 15-29a1672 1672 0 0 0 79-193zm-31 135-17 36c25 37 57 79 95 109l23-17c-36-40-73-85-101-128zm188 73a48 48 0 0 0-48 48 48 48 0 0 0 48 48 48 48 0 0 0 48-48 48 48 0 0 0-48-48z"/></svg>';
-        kickButton.addEventListener('touchstart', function (e) { e.preventDefault(); kick('keydown'); }, { passive: false });
+        kickButton.addEventListener('touchstart', function (e) { e.preventDefault(); blurGameInput(); kick('keydown'); }, { passive: false });
         kickButton.addEventListener('touchend', function () { kick('keyup'); });
         kickButton.addEventListener('touchcancel', function () { kick('keyup'); });
+        kickButton.addEventListener('contextmenu', function (e) { e.preventDefault(); });
 
         document.body.append(joystick, kickButton);
 
@@ -750,8 +839,8 @@
     function setupGamepad() {
         const pads = new Map();   // index -> { direction, kicking }
 
-        function stickDirection(x, y) {
-            return Math.hypot(x || 0, y || 0) > 0.5 ? getDirection(x, y) : '';
+        function stickDirection(x, y, previous) {
+            return Math.hypot(x || 0, y || 0) > 0.5 ? getDirection(x, y, previous) : '';
         }
 
         function poll(index) {
@@ -759,7 +848,7 @@
             const state = pads.get(index);
             if (!state) return;
             if (pad) {
-                const direction = stickDirection(pad.axes[0], pad.axes[1]) || stickDirection(pad.axes[2], pad.axes[3]);
+                const direction = stickDirection(pad.axes[0], pad.axes[1], state.direction) || stickDirection(pad.axes[2], pad.axes[3], state.direction);
                 if (direction !== state.direction) {
                     state.direction = direction;
                     emulateKeys(direction);
